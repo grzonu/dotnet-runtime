@@ -11,7 +11,8 @@ pid=$(grep -o 'pid=[0-9]*' "$D/hold-$build.log" | cut -d= -f2)
 rm -f "$D/core-$build"
 /root/tools/dotnet-dump collect -p "$pid" -o "$D/core-$build" --type Full >/dev/null
 kill "$pid" || true
-A=( $(/root/tools/dotnet-dump analyze "$D/core-$build" -c "dumpheap -type System.Text.Json.JsonSerializerOptions -short" -c exit | grep -E '^[0-9a-f]{12,}' ) )
+mt=$(/root/tools/dotnet-dump analyze "$D/core-$build" -c "dumpheap -stat -type System.Text.Json.JsonSerializerOptions" -c exit | awk '$NF=="System.Text.Json.JsonSerializerOptions" {print $1}')
+A=( $(/root/tools/dotnet-dump analyze "$D/core-$build" -c "dumpheap -mt $mt -short" -c exit | grep -E '^[0-9a-f]{12,}' ) )
 echo "JsonSerializerOptions instances on the heap: ${#A[@]}"
 addr=${A[$(( ${#A[@]} / 2 ))]}
 echo "gcroot of $addr:"
