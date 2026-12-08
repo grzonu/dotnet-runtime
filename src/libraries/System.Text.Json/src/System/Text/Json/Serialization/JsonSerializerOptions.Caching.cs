@@ -237,6 +237,30 @@ namespace System.Text.Json
             _objectTypeInfo = null;
         }
 
+#if NET
+        /// <summary>
+        /// Creates the read-only copy of this instance that metadata for collectible types is built with.
+        /// The copy is never handed out other than through the metadata it builds, and it only caches into <paramref name="context"/>.
+        /// </summary>
+        private JsonSerializerOptions CreateCopyForCollectibleTypes(CachingContext context)
+        {
+            Debug.Assert(IsReadOnly);
+
+            // Not tracked for hot reload: the copy is only reachable through this instance's caching context, and clearing
+            // that context drops the private context along with the copy.
+            var copy = new JsonSerializerOptions(this, trackInstance: false)
+            {
+                _effectiveJsonTypeInfoResolver = _effectiveJsonTypeInfoResolver,
+                _cachingContext = context,
+            };
+
+            // NB preserve write order, as in ConfigureForJsonSerializer.
+            copy._isReadOnly = true;
+            copy._isConfiguredForJsonSerializer = _isConfiguredForJsonSerializer;
+            return copy;
+        }
+#endif
+
         /// <summary>
         /// Stores and manages all reflection caches for one or more <see cref="JsonSerializerOptions"/> instances.
         /// NB the type encapsulates the original options instance and only consults that one when building new types;
@@ -247,10 +271,26 @@ namespace System.Text.Json
         {
             private readonly ConcurrentDictionary<Type, CacheEntry> _cache = new();
 #if NET
-            // A caching context can live for as long as the process does, e.g. the one backing JsonSerializerOptions.Default.
-            // Metadata for types that can be unloaded (Type.IsCollectible) is therefore stored in a ConditionalWeakTable,
-            // so that the cache does not keep such a type loaded. The table is only allocated once such a type is encountered.
+            // A caching context can live for as long as the process does, e.g. the one backing JsonSerializerOptions.Default,
+            // so it must not keep types that can be unloaded (Type.IsCollectible) loaded. Their metadata is cached as follows:
+            //
+            // - It is stored in a ConditionalWeakTable keyed on the type, so the cache does not keep the type loaded.
+            // - The metadata references the options instance it was built with, and the table's entries stay alive for as long
+            //   as their type is loaded. If that options instance were one the application uses, the application could never
+            //   release it while the type is loaded (see https://github.com/dotnet/runtime/issues/12255). The metadata is therefore
+            //   built with a private, equivalent copy of the options, which caches into a private context of its own
+            //   (_collectibleTypeContext). Nothing in that private context references this context or the application's options.
+            // - Once this context becomes unreachable, i.e. the application has released every options instance using it,
+            //   a finalizable releaser removes the private context's entries, which releases the private context and its copy.
+            //
+            // None of this is allocated until a collectible type is encountered.
+            private CachingContext? _collectibleTypeContext;
+            private CollectibleTypeContextReleaser? _collectibleTypeContextReleaser;
+
+            // Only used by a private context (_isCollectibleTypeContext).
+            private readonly bool _isCollectibleTypeContext;
             private ConditionalWeakTable<Type, CacheEntry>? _collectibleTypeCache;
+            private volatile bool _isReleased;
 #else
             private readonly Func<Type, CacheEntry> _cacheEntryFactory;
 #endif
@@ -264,6 +304,15 @@ namespace System.Text.Json
 #endif
             }
 
+#if NET
+            private CachingContext(JsonSerializerOptions sourceOptions)
+            {
+                Options = sourceOptions.CreateCopyForCollectibleTypes(this);
+                HashCode = -1; // never shared, never looked up by equivalence
+                _isCollectibleTypeContext = true;
+            }
+#endif
+
             public JsonSerializerOptions Options { get; }
             public int HashCode { get; }
             // Property only accessed by reflection in testing -- do not remove.
@@ -274,6 +323,11 @@ namespace System.Text.Json
                 {
                     int count = _cache.Count;
 #if NET
+                    if (_collectibleTypeContext is { } collectibleTypeContext)
+                    {
+                        count += collectibleTypeContext.Count;
+                    }
+
                     if (_collectibleTypeCache is { } collectibleTypeCache)
                     {
                         foreach (KeyValuePair<Type, CacheEntry> _ in collectibleTypeCache)
@@ -288,7 +342,26 @@ namespace System.Text.Json
 
             public JsonTypeInfo? GetOrAddTypeInfo(Type type, bool fallBackToNearestAncestorType = false)
             {
+#if NET
+                CacheEntry? entry;
+                if (_isCollectibleTypeContext && type.IsCollectible)
+                {
+                    entry = GetOrAddCollectibleCacheEntry(type);
+                }
+                else if (!_cache.TryGetValue(type, out entry))
+                {
+                    if (type.IsCollectible)
+                    {
+                        // Resolve it entirely in the private context, including the nearest ancestor fallback,
+                        // so that its metadata never references this context.
+                        return GetOrCreateCollectibleTypeContext().GetOrAddTypeInfo(type, fallBackToNearestAncestorType);
+                    }
+
+                    entry = _cache.GetOrAdd(type, CreateCacheEntry, this);
+                }
+#else
                 CacheEntry entry = GetOrAddCacheEntry(type);
+#endif
                 return fallBackToNearestAncestorType && !entry.HasResult
                     ? FallBackToNearestAncestor(type, entry)
                     : entry.GetResult();
@@ -299,9 +372,14 @@ namespace System.Text.Json
                 if (!_cache.TryGetValue(type, out CacheEntry? entry))
                 {
 #if NET
-                    if (_collectibleTypeCache is { } collectibleTypeCache && type.IsCollectible)
+                    if (type.IsCollectible)
                     {
-                        collectibleTypeCache.TryGetValue(type, out entry);
+                        if (_collectibleTypeContext is { } collectibleTypeContext)
+                        {
+                            return collectibleTypeContext.TryGetTypeInfo(type, out typeInfo);
+                        }
+
+                        _collectibleTypeCache?.TryGetValue(type, out entry);
                     }
 #endif
                 }
@@ -314,6 +392,13 @@ namespace System.Text.Json
             {
                 _cache.Clear();
 #if NET
+                // Drop the private context altogether: it is rebuilt from the current configuration on next use.
+                if (Interlocked.Exchange(ref _collectibleTypeContext, null) is { } collectibleTypeContext)
+                {
+                    Interlocked.Exchange(ref _collectibleTypeContextReleaser, null)?.Suppress();
+                    collectibleTypeContext.Release();
+                }
+
                 _collectibleTypeCache?.Clear();
 #endif
             }
@@ -328,7 +413,9 @@ namespace System.Text.Json
 
                 if (type.IsCollectible)
                 {
-                    return GetOrAddCollectibleCacheEntry(type);
+                    return _isCollectibleTypeContext
+                        ? GetOrAddCollectibleCacheEntry(type)
+                        : GetOrCreateCollectibleTypeContext().GetOrAddCacheEntry(type);
                 }
 
                 return _cache.GetOrAdd(type, CreateCacheEntry, this);
@@ -340,14 +427,96 @@ namespace System.Text.Json
 #if NET
             private CacheEntry GetOrAddCollectibleCacheEntry(Type type)
             {
+                Debug.Assert(_isCollectibleTypeContext);
+
                 ConditionalWeakTable<Type, CacheEntry> collectibleTypeCache =
                     _collectibleTypeCache ??
                     Interlocked.CompareExchange(ref _collectibleTypeCache, new(), null) ??
                     _collectibleTypeCache;
 
-                return collectibleTypeCache.TryGetValue(type, out CacheEntry? entry)
-                    ? entry
-                    : collectibleTypeCache.GetOrAdd(type, CreateCacheEntry, this);
+                if (collectibleTypeCache.TryGetValue(type, out CacheEntry? entry))
+                {
+                    return entry;
+                }
+
+                if (_isReleased)
+                {
+                    // The context this one belonged to is gone, but metadata built by it is still in use somewhere.
+                    // Caching more entries would keep this context alive for as long as their types are loaded.
+                    return CreateCacheEntry(type, this);
+                }
+
+                entry = collectibleTypeCache.GetOrAdd(type, CreateCacheEntry, this);
+
+                if (_isReleased)
+                {
+                    // Released concurrently, possibly after the entries were removed.
+                    collectibleTypeCache.Remove(type);
+                }
+
+                return entry;
+            }
+
+            private CachingContext GetOrCreateCollectibleTypeContext()
+            {
+                Debug.Assert(!_isCollectibleTypeContext);
+                return _collectibleTypeContext ?? Create();
+
+                CachingContext Create()
+                {
+                    var candidate = new CachingContext(Options);
+                    if (Interlocked.CompareExchange(ref _collectibleTypeContext, candidate, null) is { } existing)
+                    {
+                        return existing;
+                    }
+
+                    Interlocked.Exchange(ref _collectibleTypeContextReleaser, new CollectibleTypeContextReleaser(candidate))?.Suppress();
+                    return candidate;
+                }
+            }
+
+            /// <summary>
+            /// Removes the entries of a private context, which releases the context once nothing else references it.
+            /// </summary>
+            private void Release()
+            {
+                Debug.Assert(_isCollectibleTypeContext);
+                _isReleased = true;
+
+                if (_collectibleTypeCache is { } collectibleTypeCache)
+                {
+                    // An unreferenced table only releases its entries once it has been finalized, and it cannot be
+                    // finalized while its entries reference it. Removing the keys releases the entries right away.
+                    foreach (KeyValuePair<Type, CacheEntry> entry in collectibleTypeCache)
+                    {
+                        collectibleTypeCache.Remove(entry.Key);
+                    }
+                }
+            }
+
+            /// <summary>
+            /// Only referenced by the caching context that owns a private context for collectible types,
+            /// so it is finalized once that caching context is unreachable.
+            /// </summary>
+            private sealed class CollectibleTypeContextReleaser
+            {
+                private CachingContext? _collectibleTypeContext;
+
+                public CollectibleTypeContextReleaser(CachingContext collectibleTypeContext)
+                {
+                    _collectibleTypeContext = collectibleTypeContext;
+                }
+
+                public void Suppress()
+                {
+                    _collectibleTypeContext = null;
+                    GC.SuppressFinalize(this);
+                }
+
+                ~CollectibleTypeContextReleaser()
+                {
+                    _collectibleTypeContext?.Release();
+                }
             }
 #endif
 
