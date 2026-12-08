@@ -255,13 +255,15 @@ namespace System.Text.Json
             // A context that holds a table therefore stays alive for as long as one of the types in the table is loaded,
             // even after the application has dropped every options instance that uses the context. To keep an application
             // that goes through many options instances from accumulating all of them, a context gives its table up once
-            // it has not used it between two gen2 collections; it rebuilds the metadata if it needs it again.
+            // it has not used it for a while; it rebuilds the metadata if it needs it again.
+            private const int CollectibleTypeCacheIdleMilliseconds = 1000;
+            private const int CollectibleTypeCacheTrimIntervalMilliseconds = 250;
             private static readonly ConditionalWeakTable<CachingContext, object?> s_contextsCachingCollectibleTypes = new();
             private static readonly Lock s_contextsCachingCollectibleTypesLock = new();
-            private static volatile int s_lastTrimGen2Count = GC.CollectionCount(2);
+            private static volatile int s_lastTrimTickCount = Environment.TickCount;
 
             private volatile ConditionalWeakTable<Type, CacheEntry>? _collectibleTypeCache;
-            private int _collectibleTypeCacheLastUsedGen2Count;
+            private int _collectibleTypeCacheLastUsedTickCount;
 #else
             private readonly Func<Type, CacheEntry> _cacheEntryFactory;
 #endif
@@ -351,16 +353,16 @@ namespace System.Text.Json
 #if NET
             private CacheEntry GetOrAddCollectibleCacheEntry(Type type)
             {
-                int gen2Count = GC.CollectionCount(2);
+                int tickCount = Environment.TickCount;
 
-                if (_collectibleTypeCacheLastUsedGen2Count != gen2Count)
+                if (_collectibleTypeCacheLastUsedTickCount != tickCount)
                 {
-                    _collectibleTypeCacheLastUsedGen2Count = gen2Count;
+                    _collectibleTypeCacheLastUsedTickCount = tickCount;
                 }
 
-                if (s_lastTrimGen2Count != gen2Count)
+                if (tickCount - s_lastTrimTickCount >= CollectibleTypeCacheTrimIntervalMilliseconds)
                 {
-                    TrimCollectibleTypeCaches(gen2Count);
+                    TrimCollectibleTypeCaches(tickCount);
                 }
 
                 ConditionalWeakTable<Type, CacheEntry> collectibleTypeCache = _collectibleTypeCache ?? AcquireCollectibleTypeCache();
@@ -384,24 +386,24 @@ namespace System.Text.Json
                 }
             }
 
-            private static void TrimCollectibleTypeCaches(int gen2Count)
+            private static void TrimCollectibleTypeCaches(int tickCount)
             {
                 List<ConditionalWeakTable<Type, CacheEntry>>? trimmedCaches = null;
 
                 lock (s_contextsCachingCollectibleTypesLock)
                 {
-                    if (s_lastTrimGen2Count == gen2Count)
+                    if (tickCount - s_lastTrimTickCount < CollectibleTypeCacheTrimIntervalMilliseconds)
                     {
                         return;
                     }
 
-                    s_lastTrimGen2Count = gen2Count;
+                    s_lastTrimTickCount = tickCount;
 
                     foreach (KeyValuePair<CachingContext, object?> entry in s_contextsCachingCollectibleTypes)
                     {
                         CachingContext context = entry.Key;
 
-                        if (gen2Count - context._collectibleTypeCacheLastUsedGen2Count >= 2 &&
+                        if (tickCount - context._collectibleTypeCacheLastUsedTickCount >= CollectibleTypeCacheIdleMilliseconds &&
                             context._collectibleTypeCache is { } collectibleTypeCache)
                         {
                             context._collectibleTypeCache = null;
