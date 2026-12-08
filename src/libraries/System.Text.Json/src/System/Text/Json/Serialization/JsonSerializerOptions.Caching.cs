@@ -250,7 +250,18 @@ namespace System.Text.Json
             // A caching context can live for as long as the process does, e.g. the one backing JsonSerializerOptions.Default.
             // Metadata for types that can be unloaded (Type.IsCollectible) is therefore stored in a ConditionalWeakTable,
             // so that the cache does not keep such a type loaded. The table is only allocated once such a type is encountered.
-            private ConditionalWeakTable<Type, CacheEntry>? _collectibleTypeCache;
+            //
+            // The metadata references the options instance it was created for, and with it this caching context and the table.
+            // A context that holds a table therefore stays alive for as long as one of the types in the table is loaded,
+            // even after the application has dropped every options instance that uses the context. To keep an application
+            // that goes through many options instances from accumulating all of them, a context gives its table up once
+            // it has not used it between two gen2 collections; it rebuilds the metadata if it needs it again.
+            private static readonly ConditionalWeakTable<CachingContext, object?> s_contextsCachingCollectibleTypes = new();
+            private static readonly Lock s_contextsCachingCollectibleTypesLock = new();
+            private static volatile int s_lastTrimGen2Count = GC.CollectionCount(2);
+
+            private volatile ConditionalWeakTable<Type, CacheEntry>? _collectibleTypeCache;
+            private int _collectibleTypeCacheLastUsedGen2Count;
 #else
             private readonly Func<Type, CacheEntry> _cacheEntryFactory;
 #endif
@@ -340,14 +351,78 @@ namespace System.Text.Json
 #if NET
             private CacheEntry GetOrAddCollectibleCacheEntry(Type type)
             {
-                ConditionalWeakTable<Type, CacheEntry> collectibleTypeCache =
-                    _collectibleTypeCache ??
-                    Interlocked.CompareExchange(ref _collectibleTypeCache, new(), null) ??
-                    _collectibleTypeCache;
+                int gen2Count = GC.CollectionCount(2);
+
+                if (_collectibleTypeCacheLastUsedGen2Count != gen2Count)
+                {
+                    _collectibleTypeCacheLastUsedGen2Count = gen2Count;
+                }
+
+                if (s_lastTrimGen2Count != gen2Count)
+                {
+                    TrimCollectibleTypeCaches(gen2Count);
+                }
+
+                ConditionalWeakTable<Type, CacheEntry> collectibleTypeCache = _collectibleTypeCache ?? AcquireCollectibleTypeCache();
 
                 return collectibleTypeCache.TryGetValue(type, out CacheEntry? entry)
                     ? entry
                     : collectibleTypeCache.GetOrAdd(type, CreateCacheEntry, this);
+            }
+
+            private ConditionalWeakTable<Type, CacheEntry> AcquireCollectibleTypeCache()
+            {
+                lock (s_contextsCachingCollectibleTypesLock)
+                {
+                    if (_collectibleTypeCache is { } collectibleTypeCache)
+                    {
+                        return collectibleTypeCache;
+                    }
+
+                    s_contextsCachingCollectibleTypes.TryAdd(this, null);
+                    return _collectibleTypeCache = new();
+                }
+            }
+
+            private static void TrimCollectibleTypeCaches(int gen2Count)
+            {
+                List<ConditionalWeakTable<Type, CacheEntry>>? trimmedCaches = null;
+
+                lock (s_contextsCachingCollectibleTypesLock)
+                {
+                    if (s_lastTrimGen2Count == gen2Count)
+                    {
+                        return;
+                    }
+
+                    s_lastTrimGen2Count = gen2Count;
+
+                    foreach (KeyValuePair<CachingContext, object?> entry in s_contextsCachingCollectibleTypes)
+                    {
+                        CachingContext context = entry.Key;
+
+                        if (gen2Count - context._collectibleTypeCacheLastUsedGen2Count >= 2 &&
+                            context._collectibleTypeCache is { } collectibleTypeCache)
+                        {
+                            context._collectibleTypeCache = null;
+                            s_contextsCachingCollectibleTypes.Remove(context);
+                            (trimmedCaches ??= new()).Add(collectibleTypeCache);
+                        }
+                    }
+                }
+
+                if (trimmedCaches is not null)
+                {
+                    // A table that is no longer referenced only releases its entries once it has been finalized.
+                    // Removing the keys releases them, and with them the context the table was taken from, right away.
+                    foreach (ConditionalWeakTable<Type, CacheEntry> collectibleTypeCache in trimmedCaches)
+                    {
+                        foreach (KeyValuePair<Type, CacheEntry> entry in collectibleTypeCache)
+                        {
+                            collectibleTypeCache.Remove(entry.Key);
+                        }
+                    }
+                }
             }
 #endif
 
