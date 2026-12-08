@@ -1,0 +1,18 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net11.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AssemblyName>StjRetention</AssemblyName>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Reference Include="System.Text.Json" HintPath="$(StjDir)/System.Text.Json.dll" />
+    <Reference Include="System.Text.Encodings.Web" HintPath="$(StjDir)/System.Text.Encodings.Web.dll" />
+    <Reference Include="System.IO.Pipelines" HintPath="$(StjDir)/System.IO.Pipelines.dll" />
+    <Analyzer Include="$(StjGen)" Condition="'$(StjGen)' != ''" />
+  </ItemGroup>
+
+</Project>
