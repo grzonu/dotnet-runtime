@@ -499,6 +499,109 @@ namespace System.Text.Json.Serialization.Tests
             }
         }
 
+        [ActiveIssue("https://github.com/dotnet/runtime/issues/34072", TestRuntimes.Mono)]
+        [ConditionalFact(typeof(RemoteExecutor), nameof(RemoteExecutor.IsSupported))]
+        public static void OptionsInstancesUsedWithCollectibleTypes_AreNotKeptAliveByTheTypes()
+        {
+            RemoteExecutor.Invoke(static () =>
+                {
+                    var loadContext = new AssemblyLoadContext(nameof(OptionsInstancesUsedWithCollectibleTypes_AreNotKeptAliveByTheTypes), isCollectible: true);
+                    Type collectibleType = LoadCollectibleCopy(loadContext, typeof(ClassLoadedIntoCollectibleContext));
+                    object value = Activator.CreateInstance(collectibleType)!;
+
+                    WeakReference[] options = SerializeWithNewOptionsInstances(collectibleType, value, count: 100);
+
+                    for (int i = 0; i < 10 && options.Any(o => o.IsAlive); i++)
+                    {
+                        GC.Collect();
+                        GC.WaitForPendingFinalizers();
+                    }
+
+                    // The type is still loaded, but the options instances that serialized it have been released.
+                    Assert.All(options, o => Assert.False(o.IsAlive));
+                    Assert.Equal("""{"Name":null,"Number":0,"Child":null}""", JsonSerializer.Serialize(value, collectibleType));
+                    GC.KeepAlive(loadContext);
+                }, new RemoteInvokeOptions() {
+                    TimeOut = RemoteExecutor.FailWaitTimeoutMilliseconds * PlatformDetection.SlowRuntimeTimeoutModifier
+                }).Dispose();
+        }
+
+        [ActiveIssue("https://github.com/dotnet/runtime/issues/34072", TestRuntimes.Mono)]
+        [ConditionalFact(typeof(RemoteExecutor), nameof(RemoteExecutor.IsSupported))]
+        public static void EquivalentOptionsInstances_ShareCachingContexts_AfterManyOptionsInstancesCachedCollectibleTypes()
+        {
+            RemoteExecutor.Invoke(static () =>
+                {
+                    var loadContext = new AssemblyLoadContext(nameof(EquivalentOptionsInstances_ShareCachingContexts_AfterManyOptionsInstancesCachedCollectibleTypes), isCollectible: true);
+                    Type collectibleType = LoadCollectibleCopy(loadContext, typeof(ClassLoadedIntoCollectibleContext));
+                    object value = Activator.CreateInstance(collectibleType)!;
+
+                    // More caching contexts than the number of contexts tracked for sharing.
+                    WeakReference[] options = SerializeWithNewOptionsInstances(collectibleType, value, count: 200);
+                    for (int i = 0; i < 10 && options.Any(o => o.IsAlive); i++)
+                    {
+                        GC.Collect();
+                        GC.WaitForPendingFinalizers();
+                    }
+
+                    FieldInfo cacheField = typeof(JsonSerializerOptions).GetField("_cachingContext", BindingFlags.NonPublic | BindingFlags.Instance);
+                    Assert.NotNull(cacheField);
+
+                    var options1 = new JsonSerializerOptions { WriteIndented = true, MaxDepth = 17 };
+                    var options2 = new JsonSerializerOptions { WriteIndented = true, MaxDepth = 17 };
+                    JsonSerializer.Serialize(value, collectibleType, options1);
+                    JsonSerializer.Serialize(value, collectibleType, options2);
+
+                    Assert.NotNull(cacheField.GetValue(options1));
+                    Assert.Same(cacheField.GetValue(options1), cacheField.GetValue(options2));
+                    GC.KeepAlive(loadContext);
+                }, new RemoteInvokeOptions() {
+                    TimeOut = RemoteExecutor.FailWaitTimeoutMilliseconds * PlatformDetection.SlowRuntimeTimeoutModifier
+                }).Dispose();
+        }
+
+        [ActiveIssue("https://github.com/dotnet/runtime/issues/34072", TestRuntimes.Mono)]
+        [ConditionalFact(typeof(RemoteExecutor), nameof(RemoteExecutor.IsSupported))]
+        public static void TypesFromCollectibleAssemblyLoadContext_MetadataUsesEquivalentReadOnlyOptions()
+        {
+            RemoteExecutor.Invoke(static () =>
+                {
+                    var loadContext = new AssemblyLoadContext(nameof(TypesFromCollectibleAssemblyLoadContext_MetadataUsesEquivalentReadOnlyOptions), isCollectible: true);
+                    Type collectibleType = LoadCollectibleCopy(loadContext, typeof(ClassLoadedIntoCollectibleContext));
+                    var options = new JsonSerializerOptions { WriteIndented = true, PropertyNamingPolicy = JsonNamingPolicy.CamelCase };
+                    options.MakeReadOnly(populateMissingResolver: true);
+
+                    JsonTypeInfo typeInfo = options.GetTypeInfo(collectibleType);
+
+                    Assert.Same(typeInfo, options.GetTypeInfo(collectibleType));
+                    Assert.True(typeInfo.Options.IsReadOnly);
+                    Assert.True(typeInfo.Options.WriteIndented);
+                    Assert.Same(JsonNamingPolicy.CamelCase, typeInfo.Options.PropertyNamingPolicy);
+                    Assert.Same(options.TypeInfoResolver, typeInfo.Options.TypeInfoResolver);
+                    Assert.Equal("number", typeInfo.Properties.Single(p => p.Name == "number").Name);
+                    Assert.Same(options, options.GetTypeInfo(typeof(int)).Options);
+                    GC.KeepAlive(loadContext);
+                }, new RemoteInvokeOptions() {
+                    TimeOut = RemoteExecutor.FailWaitTimeoutMilliseconds * PlatformDetection.SlowRuntimeTimeoutModifier
+                }).Dispose();
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static WeakReference[] SerializeWithNewOptionsInstances(Type type, object value, int count)
+        {
+            var result = new WeakReference[count];
+            for (int i = 0; i < count; i++)
+            {
+                // A resolver instance of its own makes every options instance non-equivalent to the others,
+                // so that every one of them gets a caching context of its own.
+                var options = new JsonSerializerOptions { TypeInfoResolver = new DefaultJsonTypeInfoResolver() };
+                Assert.Equal("""{"Name":null,"Number":0,"Child":null}""", JsonSerializer.Serialize(value, type, options));
+                result[i] = new WeakReference(options);
+            }
+
+            return result;
+        }
+
         public enum CollectibleTypeScenario
         {
             DefaultOptions,
