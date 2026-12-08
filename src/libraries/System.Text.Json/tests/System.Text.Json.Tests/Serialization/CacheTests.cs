@@ -499,6 +499,73 @@ namespace System.Text.Json.Serialization.Tests
             }
         }
 
+        [ActiveIssue("https://github.com/dotnet/runtime/issues/34072", TestRuntimes.Mono)]
+        [ConditionalFact(typeof(RemoteExecutor), nameof(RemoteExecutor.IsSupported))]
+        public static void OptionsUsedWithCollectibleTypes_AreNotKeptAliveByTheTypes()
+        {
+            RemoteExecutor.Invoke(static () =>
+                {
+                    const int OptionsCount = 200;
+                    var loadContext = new AssemblyLoadContext(nameof(OptionsUsedWithCollectibleTypes_AreNotKeptAliveByTheTypes), isCollectible: true);
+                    Type collectibleType = LoadCollectibleCopy(loadContext, typeof(ClassLoadedIntoCollectibleContext));
+
+                    List<WeakReference> droppedOptions = SerializeWithOptionsThatAreNotEquivalent(collectibleType, OptionsCount);
+
+                    GC.Collect();
+                    GC.WaitForPendingFinalizers();
+                    GC.Collect();
+
+                    // The metadata of a collectible type lives as long as the type and references the options it was created for,
+                    // so some of the options instances stay alive, but their number must not grow with the number of instances used.
+                    Assert.InRange(droppedOptions.Count(options => options.IsAlive), 0, OptionsCount / 2);
+                    GC.KeepAlive(loadContext);
+                }, new RemoteInvokeOptions() {
+                    TimeOut = RemoteExecutor.FailWaitTimeoutMilliseconds * PlatformDetection.SlowRuntimeTimeoutModifier
+                }).Dispose();
+
+            [MethodImpl(MethodImplOptions.NoInlining)]
+            static List<WeakReference> SerializeWithOptionsThatAreNotEquivalent(Type collectibleType, int count)
+            {
+                var droppedOptions = new List<WeakReference>();
+                object value = Activator.CreateInstance(collectibleType)!;
+
+                for (int i = 0; i < count; i++)
+                {
+                    var options = new JsonSerializerOptions { TypeInfoResolver = new DefaultJsonTypeInfoResolver() };
+                    Assert.Equal("""{"Name":null,"Number":0,"Child":null}""", JsonSerializer.Serialize(value, collectibleType, options));
+                    droppedOptions.Add(new WeakReference(options));
+                }
+
+                return droppedOptions;
+            }
+        }
+
+        [ConditionalFact(typeof(RemoteExecutor), nameof(RemoteExecutor.IsSupported))]
+        public static void OptionsInUse_KeepTheirMetadataForCollectibleTypes_WhileOtherOptionsComeAndGo()
+        {
+            RemoteExecutor.Invoke(static () =>
+                {
+                    var loadContext = new AssemblyLoadContext(nameof(OptionsInUse_KeepTheirMetadataForCollectibleTypes_WhileOtherOptionsComeAndGo), isCollectible: true);
+                    Type collectibleType = LoadCollectibleCopy(loadContext, typeof(ClassLoadedIntoCollectibleContext));
+                    object value = Activator.CreateInstance(collectibleType)!;
+                    var longLivedOptions = new JsonSerializerOptions { TypeInfoResolver = new DefaultJsonTypeInfoResolver() };
+                    longLivedOptions.MakeReadOnly();
+                    JsonTypeInfo typeInfo = longLivedOptions.GetTypeInfo(collectibleType);
+
+                    for (int i = 0; i < 200; i++)
+                    {
+                        var transientOptions = new JsonSerializerOptions { TypeInfoResolver = new DefaultJsonTypeInfoResolver() };
+                        Assert.Equal("""{"Name":null,"Number":0,"Child":null}""", JsonSerializer.Serialize(value, collectibleType, transientOptions));
+                        Assert.Equal("""{"Name":null,"Number":0,"Child":null}""", JsonSerializer.Serialize(value, collectibleType, longLivedOptions));
+                    }
+
+                    Assert.Same(typeInfo, longLivedOptions.GetTypeInfo(collectibleType));
+                    GC.KeepAlive(loadContext);
+                }, new RemoteInvokeOptions() {
+                    TimeOut = RemoteExecutor.FailWaitTimeoutMilliseconds * PlatformDetection.SlowRuntimeTimeoutModifier
+                }).Dispose();
+        }
+
         public enum CollectibleTypeScenario
         {
             DefaultOptions,

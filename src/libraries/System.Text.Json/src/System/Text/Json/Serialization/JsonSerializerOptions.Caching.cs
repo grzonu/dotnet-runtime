@@ -250,7 +250,19 @@ namespace System.Text.Json
             // A caching context can live for as long as the process does, e.g. the one backing JsonSerializerOptions.Default.
             // Metadata for types that can be unloaded (Type.IsCollectible) is therefore stored in a ConditionalWeakTable,
             // so that the cache does not keep such a type loaded. The table is only allocated once such a type is encountered.
-            private ConditionalWeakTable<Type, CacheEntry>? _collectibleTypeCache;
+            //
+            // The metadata references the options instance it was created for, and with it this caching context and the table.
+            // A context that holds a table therefore stays alive for as long as one of the types in the table is loaded,
+            // even after the application has dropped every options instance that uses the context. To keep an application
+            // that goes through many options instances from accumulating all of them, only a fixed number of contexts
+            // hold a table at any time: once that many do, a context that needs a table takes the place of one
+            // that has not used its own recently, and that one rebuilds the metadata if it needs it again.
+            private const int MaxContextsCachingCollectibleTypes = 32;
+            private static readonly WeakReference<CachingContext>?[] s_contextsCachingCollectibleTypes = new WeakReference<CachingContext>?[MaxContextsCachingCollectibleTypes];
+            private static int s_nextEvictionCandidate;
+
+            private volatile ConditionalWeakTable<Type, CacheEntry>? _collectibleTypeCache;
+            private volatile bool _collectibleTypeCacheUsedRecently;
 #else
             private readonly Func<Type, CacheEntry> _cacheEntryFactory;
 #endif
@@ -340,14 +352,87 @@ namespace System.Text.Json
 #if NET
             private CacheEntry GetOrAddCollectibleCacheEntry(Type type)
             {
-                ConditionalWeakTable<Type, CacheEntry> collectibleTypeCache =
-                    _collectibleTypeCache ??
-                    Interlocked.CompareExchange(ref _collectibleTypeCache, new(), null) ??
-                    _collectibleTypeCache;
+                ConditionalWeakTable<Type, CacheEntry> collectibleTypeCache = _collectibleTypeCache ?? AcquireCollectibleTypeCache();
+
+                if (!_collectibleTypeCacheUsedRecently)
+                {
+                    _collectibleTypeCacheUsedRecently = true;
+                }
 
                 return collectibleTypeCache.TryGetValue(type, out CacheEntry? entry)
                     ? entry
                     : collectibleTypeCache.GetOrAdd(type, CreateCacheEntry, this);
+            }
+
+            private ConditionalWeakTable<Type, CacheEntry> AcquireCollectibleTypeCache()
+            {
+                WeakReference<CachingContext>?[] contexts = s_contextsCachingCollectibleTypes;
+                ConditionalWeakTable<Type, CacheEntry>? collectibleTypeCache;
+                ConditionalWeakTable<Type, CacheEntry>? evictedCache = null;
+
+                lock (contexts)
+                {
+                    collectibleTypeCache = _collectibleTypeCache;
+                    if (collectibleTypeCache is not null)
+                    {
+                        return collectibleTypeCache;
+                    }
+
+                    int index = -1;
+                    for (int i = 0; i < contexts.Length; i++)
+                    {
+                        if (contexts[i] is not { } weakRef || !weakRef.TryGetTarget(out _))
+                        {
+                            index = i;
+                            break;
+                        }
+                    }
+
+                    if (index < 0)
+                    {
+                        // Every slot belongs to a context that is still alive. Take the table away from the first context,
+                        // counting from where the previous search stopped, that has not used its table since a search last passed it.
+                        index = s_nextEvictionCandidate;
+
+                        while (contexts[index]!.TryGetTarget(out CachingContext? other))
+                        {
+                            if (!other._collectibleTypeCacheUsedRecently)
+                            {
+                                evictedCache = other._collectibleTypeCache;
+                                other._collectibleTypeCache = null;
+                                break;
+                            }
+
+                            other._collectibleTypeCacheUsedRecently = false;
+                            index = (index + 1) % contexts.Length;
+                        }
+
+                        s_nextEvictionCandidate = (index + 1) % contexts.Length;
+                    }
+
+                    if (contexts[index] is { } slot)
+                    {
+                        slot.SetTarget(this);
+                    }
+                    else
+                    {
+                        contexts[index] = new(this);
+                    }
+
+                    _collectibleTypeCache = collectibleTypeCache = new();
+                }
+
+                if (evictedCache is not null)
+                {
+                    // A table that is no longer referenced only releases its entries once it has been finalized.
+                    // Removing the keys releases them, and with them the context the table was taken from, right away.
+                    foreach (KeyValuePair<Type, CacheEntry> entry in evictedCache)
+                    {
+                        evictedCache.Remove(entry.Key);
+                    }
+                }
+
+                return collectibleTypeCache;
             }
 #endif
 
