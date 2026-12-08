@@ -246,7 +246,9 @@ namespace System.Text.Json
         {
             Debug.Assert(IsReadOnly);
 
-            var copy = new JsonSerializerOptions(this)
+            // Not tracked for hot reload: the copy is only reachable through this instance's caching context, and clearing
+            // that context drops the private context along with the copy.
+            var copy = new JsonSerializerOptions(this, trackInstance: false)
             {
                 _effectiveJsonTypeInfoResolver = _effectiveJsonTypeInfoResolver,
                 _cachingContext = context,
