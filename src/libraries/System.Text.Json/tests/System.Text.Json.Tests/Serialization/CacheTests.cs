@@ -8,6 +8,7 @@ using System.Linq;
 using System.Reflection;
 using System.Runtime.CompilerServices;
 #if NET
+using System.Reflection.Emit;
 using System.Runtime.Loader;
 #endif
 using System.Text.Encodings.Web;
@@ -430,6 +431,72 @@ namespace System.Text.Json.Serialization.Tests
                 }, new RemoteInvokeOptions() {
                     TimeOut = RemoteExecutor.FailWaitTimeoutMilliseconds * PlatformDetection.SlowRuntimeTimeoutModifier
                 }).Dispose();
+        }
+
+        [ActiveIssue("https://github.com/dotnet/runtime/issues/34072", TestRuntimes.Mono)]
+        [ConditionalFact(typeof(RemoteExecutor), nameof(RemoteExecutor.IsSupported))]
+        public static void TypesFromCollectibleAssemblyLoadContext_DoNotPreventUnloading_WhenSerializedAfterUnloadWasRequested()
+        {
+            RemoteExecutor.Invoke(static () =>
+                {
+                    WeakReference loadContext = SerializeTypeAfterUnloadWasRequested();
+
+                    for (int i = 0; i < 10 && loadContext.IsAlive; i++)
+                    {
+                        GC.Collect();
+                        GC.WaitForPendingFinalizers();
+                    }
+
+                    Assert.False(loadContext.IsAlive);
+                }, new RemoteInvokeOptions() {
+                    TimeOut = RemoteExecutor.FailWaitTimeoutMilliseconds * PlatformDetection.SlowRuntimeTimeoutModifier
+                }).Dispose();
+
+            [MethodImpl(MethodImplOptions.NoInlining)]
+            static WeakReference SerializeTypeAfterUnloadWasRequested()
+            {
+                var loadContext = new AssemblyLoadContext(nameof(TypesFromCollectibleAssemblyLoadContext_DoNotPreventUnloading_WhenSerializedAfterUnloadWasRequested), isCollectible: true);
+                Type collectibleType = LoadCollectibleCopy(loadContext, typeof(ClassLoadedIntoCollectibleContext));
+
+                // The context stays loaded for as long as its types are referenced, and code can keep using them.
+                loadContext.Unload();
+                Assert.Equal("""{"Name":null,"Number":0,"Child":null}""", JsonSerializer.Serialize(Activator.CreateInstance(collectibleType), collectibleType));
+                return new WeakReference(loadContext);
+            }
+        }
+
+        [ActiveIssue("https://github.com/dotnet/runtime/issues/34072", TestRuntimes.Mono)]
+        [ConditionalFact(typeof(PlatformDetection), nameof(PlatformDetection.IsReflectionEmitSupported))]
+        public static void TypesFromCollectibleDynamicAssembly_DoNotPreventUnloading()
+        {
+            var longLivedOptions = new JsonSerializerOptions { IncludeFields = true };
+            WeakReference dynamicType = RoundtripTypeFromCollectibleDynamicAssembly(longLivedOptions);
+
+            // A dynamic assembly is unloaded by the garbage collector alone; there is no AssemblyLoadContext to unload.
+            for (int i = 0; i < 10 && dynamicType.IsAlive; i++)
+            {
+                GC.Collect();
+                GC.WaitForPendingFinalizers();
+            }
+
+            Assert.False(dynamicType.IsAlive);
+            GC.KeepAlive(longLivedOptions);
+
+            [MethodImpl(MethodImplOptions.NoInlining)]
+            static WeakReference RoundtripTypeFromCollectibleDynamicAssembly(JsonSerializerOptions longLivedOptions)
+            {
+                AssemblyBuilder assembly = AssemblyBuilder.DefineDynamicAssembly(new AssemblyName("CollectibleDynamicAssembly"), AssemblyBuilderAccess.RunAndCollect);
+                TypeBuilder typeBuilder = assembly.DefineDynamicModule("CollectibleDynamicAssembly").DefineType("DynamicClass", TypeAttributes.Public | TypeAttributes.Class);
+                typeBuilder.DefineField("Number", typeof(int), FieldAttributes.Public);
+                Type dynamicType = typeBuilder.CreateType();
+                Assert.True(dynamicType.IsCollectible);
+
+                object value = JsonSerializer.Deserialize("""{"Number":42}""", dynamicType, longLivedOptions)!;
+                Assert.Equal("""{"Number":42}""", JsonSerializer.Serialize(value, dynamicType, longLivedOptions));
+                Assert.Equal("{}", JsonSerializer.Serialize(value, dynamicType, JsonSerializerOptions.Default));
+                Assert.Equal("""[{"Number":42}]""", JsonSerializer.Serialize(new object[] { value }, longLivedOptions));
+                return new WeakReference(dynamicType);
+            }
         }
 
         public enum CollectibleTypeScenario
