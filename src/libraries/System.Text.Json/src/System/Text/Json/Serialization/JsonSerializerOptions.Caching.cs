@@ -341,16 +341,21 @@ namespace System.Text.Json
             public JsonTypeInfo? GetOrAddTypeInfo(Type type, bool fallBackToNearestAncestorType = false)
             {
 #if NET
-                if (!_cache.TryGetValue(type, out CacheEntry? entry))
+                CacheEntry? entry;
+                if (_isCollectibleTypeContext && type.IsCollectible)
                 {
-                    if (type.IsCollectible && !_isCollectibleTypeContext)
+                    entry = GetOrAddCollectibleCacheEntry(type);
+                }
+                else if (!_cache.TryGetValue(type, out entry))
+                {
+                    if (type.IsCollectible)
                     {
                         // Resolve it entirely in the private context, including the nearest ancestor fallback,
                         // so that its metadata never references this context.
                         return GetOrCreateCollectibleTypeContext().GetOrAddTypeInfo(type, fallBackToNearestAncestorType);
                     }
 
-                    entry = GetOrAddCacheEntry(type);
+                    entry = _cache.GetOrAdd(type, CreateCacheEntry, this);
                 }
 #else
                 CacheEntry entry = GetOrAddCacheEntry(type);
