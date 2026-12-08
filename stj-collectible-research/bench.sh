@@ -7,7 +7,7 @@ out="$W/out/bench-$build"
 if [ ! -f "$out/.built" ] || [ "$W/builds/$build/System.Text.Json.dll" -nt "$out/.built" ]; then
   mkdir -p "$out"
   (cd "$W/bench" && dotnet build -c Release -v q -p:StjDir="$W/builds/$build" -p:BaseIntermediateOutputPath="$W/out/obj-bench-$build/" -o "$out" 2>&1 | grep -E " error |rror\(s\)" | grep -v " 0 Error" | head -5) || true
-  touch "$out/.built"
+  [ -f "$out/System.Text.Json.dll" ] && touch "$out/.built"
 fi
 cmp -s "$W/builds/$build/System.Text.Json.dll" "$out/System.Text.Json.dll" || { echo "wrong System.Text.Json.dll in $out"; exit 1; }
 tmp="$W/out/benchtmp-$build-$run"; rm -rf "$tmp"
